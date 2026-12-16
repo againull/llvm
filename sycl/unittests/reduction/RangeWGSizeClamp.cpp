@@ -20,74 +20,59 @@
 #include <string>
 #include <vector>
 
-// User-visible name of the reduction below. Named so that the entry points
-// are nameable (an unnamed kernel has no entry to look up).
-class RangeClampName;
-
 static constexpr char MainKernelName_OneWG[] = "RangeClampOneWG";
 static constexpr char MainKernelName_MultiWG[] = "RangeClampMultiWG";
 static constexpr char AuxKernelName_OneWG[] = "RangeClampAuxOneWG";
 static constexpr char AuxKernelName_MultiWG[] = "RangeClampAuxMultiWG";
 
-// The kernel functors (MainKrn/AuxKrn) are internal to reduction.hpp and
-// cannot be named here, so their sizes cannot be taken with sizeof. A named
-// kernel must report the exact size (checked by a static_assert in
-// handler.hpp), so the values are measured for the one configuration this test
-// instantiates (basic strategy, one int reduction on a buffer, empty lambda
-// capture): clang -fdump-record-layouts-simple, bits / 8. The Main and Aux
-// sizes do not depend on the one-group/multi-group tag. If the functor layout
-// changes, the static_assert fails to compile; update these values.
-static constexpr int64_t MainKrnSize = 96;
-static constexpr int64_t AuxKrnSize = 112;
-
-// Register the kernel names the reduction looks up, as the integration header
-// would in a real build. An unregistered entry point makes the lookup in
-// reduction_kernel_get_info throw. The main kernels are the ones the test
-// queries and inspects; the aux (second pass) kernels are instantiated too and
-// need a name and a matching size for the same static_assert.
+// Register the kernels the reduction looks up, as the integration header would
+// in a real build. The reduction below is unnamed, so each kernel's name is its
+// functor type (MainKrn/AuxKrn). That lets the stubs match the functors by
+// partial specialization and report their exact size, which a static_assert in
+// handler.hpp checks, on every host compiler. The main kernels are the ones the
+// test queries and inspects; the aux (second pass) kernels are instantiated too
+// and need a name for the same reason.
 namespace sycl {
 inline namespace _V1 {
 namespace detail {
-constexpr auto Strategy = reduction::strategy::basic;
-constexpr auto Dims = 1;
-
-template <>
-struct KernelInfo<reduction::KernelEntryPoint<
-    RangeClampName, Strategy, Dims, false, KernelOneWGTag>>
+template <typename Name, typename KernelType, typename Reduction,
+          typename KernelTag, typename OutAccT>
+struct KernelInfo<reduction::MainKrn<Name, reduction::strategy::basic, 1,
+                                     KernelType, Reduction, KernelTag, OutAccT>>
     : public unittest::MockKernelInfoBase {
-  static constexpr const char *getName() { return MainKernelName_OneWG; }
-  static constexpr int64_t getKernelSize() { return MainKrnSize; }
+  static constexpr const char *getName() {
+    return std::is_same_v<KernelTag, KernelOneWGTag> ? MainKernelName_OneWG
+                                                     : MainKernelName_MultiWG;
+  }
+  static constexpr int64_t getKernelSize() {
+    return sizeof(
+        reduction::MainKrn<Name, reduction::strategy::basic, 1, KernelType,
+                           Reduction, KernelTag, OutAccT>);
+  }
 };
 
-template <>
-struct KernelInfo<reduction::KernelEntryPoint<
-    RangeClampName, Strategy, Dims, false, KernelMultipleWGTag>>
+template <typename Name, typename KernelType, typename Reduction,
+          typename KernelTag, typename OutAccT, typename InAccT>
+struct KernelInfo<
+    reduction::AuxKrn<Name, reduction::strategy::basic, 1, KernelType,
+                      Reduction, KernelTag, OutAccT, InAccT>>
     : public unittest::MockKernelInfoBase {
-  static constexpr const char *getName() { return MainKernelName_MultiWG; }
-  static constexpr int64_t getKernelSize() { return MainKrnSize; }
-};
-
-template <>
-struct KernelInfo<reduction::KernelEntryPoint<
-    RangeClampName, Strategy, Dims, true, KernelOneWGTag>>
-    : public unittest::MockKernelInfoBase {
-  static constexpr const char *getName() { return AuxKernelName_OneWG; }
-  static constexpr int64_t getKernelSize() { return AuxKrnSize; }
-};
-
-template <>
-struct KernelInfo<reduction::KernelEntryPoint<
-    RangeClampName, Strategy, Dims, true, KernelMultipleWGTag>>
-    : public unittest::MockKernelInfoBase {
-  static constexpr const char *getName() { return AuxKernelName_MultiWG; }
-  static constexpr int64_t getKernelSize() { return AuxKrnSize; }
+  static constexpr const char *getName() {
+    return std::is_same_v<KernelTag, KernelOneWGTag> ? AuxKernelName_OneWG
+                                                     : AuxKernelName_MultiWG;
+  }
+  static constexpr int64_t getKernelSize() {
+    return sizeof(
+        reduction::AuxKrn<Name, reduction::strategy::basic, 1, KernelType,
+                          Reduction, KernelTag, OutAccT, InAccT>);
+  }
 };
 } // namespace detail
 } // namespace _V1
 } // namespace sycl
 
-// The image makes the names above known to the program manager, so
-// get_kernel_id and the executable kernel bundle resolve them.
+// The image makes the names above known to the program manager, so the
+// kernel info query and the launch resolve them.
 static sycl::unittest::MockDeviceImage RangeClampImgs[] = {
     sycl::unittest::generateDefaultImage({MainKernelName_OneWG,
                                           MainKernelName_MultiWG,
@@ -196,8 +181,8 @@ protected:
 
   // Eight work-items, one reduction. The initial work-group size is 8 (one
   // group); the one-group kernel limit decides the rest. reduction_parallel_for
-  // is called directly with a name so the entry points are the registered
-  // ones; queue::parallel_for would go through the same function.
+  // is called directly to pick the strategy; queue::parallel_for would go
+  // through the same function.
   void runEightItemReduction() {
     sycl::queue Queue;
     int Out = 0;
@@ -206,7 +191,7 @@ protected:
       Queue.submit([&](sycl::handler &CGH) {
         auto Red = sycl::reduction(Buf, CGH, sycl::plus<int>());
         sycl::detail::reduction_parallel_for<
-            RangeClampName, sycl::detail::reduction::strategy::basic>(
+            sycl::detail::auto_name, sycl::detail::reduction::strategy::basic>(
             CGH, sycl::range<1>(8),
             sycl::ext::oneapi::experimental::empty_properties_t{}, Red,
             [=](sycl::id<1>, auto &Sum) { Sum += 1; });
@@ -295,5 +280,35 @@ TEST_F(RangeWGSizeClampTest, MultiGroupLimitAboveClampedSizeIgnored) {
                                                      MainKernelName_MultiWG}));
   ASSERT_FALSE(Launches.empty());
   EXPECT_EQ(Launches[0].Local, 4u);
+  EXPECT_EQ(Launches[0].Global, 8u);
+}
+
+// A command group that uses a kernel bundle launches its kernel from that
+// bundle, which may differ from the one the query would find, so the query is
+// skipped and the work-group size is not clamped.
+TEST_F(RangeWGSizeClampTest, NoQueryWithKernelBundle) {
+  OneWGLimit = 4;
+  MultiWGLimit = 2;
+  sycl::queue Queue;
+  auto Bundle = sycl::get_kernel_bundle<sycl::bundle_state::executable>(
+      Queue.get_context());
+  int Out = 0;
+  {
+    sycl::buffer<int, 1> Buf(&Out, sycl::range<1>(1));
+    Queue.submit([&](sycl::handler &CGH) {
+      CGH.use_kernel_bundle(Bundle);
+      auto Red = sycl::reduction(Buf, CGH, sycl::plus<int>());
+      sycl::detail::reduction_parallel_for<
+          sycl::detail::auto_name, sycl::detail::reduction::strategy::basic>(
+          CGH, sycl::range<1>(8),
+          sycl::ext::oneapi::experimental::empty_properties_t{}, Red,
+          [=](sycl::id<1>, auto &Sum) { Sum += 1; });
+    });
+  }
+
+  EXPECT_TRUE(WGSizeQueries.empty());
+  ASSERT_FALSE(Launches.empty());
+  EXPECT_EQ(Launches[0].Kernel, MainKernelName_OneWG);
+  EXPECT_EQ(Launches[0].Local, 8u);
   EXPECT_EQ(Launches[0].Global, 8u);
 }

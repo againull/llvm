@@ -17,6 +17,8 @@
 #include <sycl/builtins.hpp>                        // for min
 #include <sycl/detail/export.hpp>                   // for __SYCL_EX...
 #include <sycl/detail/generic_type_traits.hpp>      // for is_sgenfloat
+#include <sycl/detail/get_device_kernel_info.hpp>   // for getDeviceKern...
+#include <sycl/detail/get_kernel_info_impl.hpp>     // for get_kernel_in...
 #include <sycl/detail/impl_utils.hpp>               // for createSyc...
 #include <sycl/detail/item_base.hpp>                // for id
 #include <sycl/detail/reduction_forward.hpp>        // for strategy
@@ -25,7 +27,6 @@
 #include <sycl/event.hpp>                           // for event
 #include <sycl/exception.hpp>                       // for make_erro...
 #include <sycl/exception_list.hpp>                  // for queue_impl
-#include <sycl/ext/oneapi/get_kernel_info.hpp>      // for get_kernel_info
 #include <sycl/functional.hpp>                      // for plus, known_op...
 #include <sycl/group.hpp>                           // for workGroup...
 #include <sycl/group_algorithm.hpp>                 // for reduce_ov...
@@ -1201,6 +1202,10 @@ template <typename KernelName, strategy S, int Dims, class... Ts> class AuxKrn {
 };
 } // namespace reduction
 
+// Tag structs to help creating unique kernels for multi-reduction cases.
+struct KernelOneWGTag {};
+struct KernelMultipleWGTag {};
+
 /// A helper to pass undefined (sycl::detail::auto_name) names unmodified. We
 /// must do that to avoid name collisions.
 template <
@@ -1277,21 +1282,37 @@ template <typename UserName, typename Functor>
 using reduction_entry_point_t =
     typename reduction_entry_point<UserName, Functor>::type;
 
-// Keep the entry-point type available for the program manager's fast lookup.
+// Selects between the one-work-group and the multi-work-group kernels of
+// strategies that compile both. Any matches every kernel.
+enum class ReductionKernelVariant { Any, OneWG, MultipleWG };
+
+template <typename KernelTag>
+inline constexpr ReductionKernelVariant reduction_kernel_variant_of =
+    std::is_same_v<KernelTag, KernelOneWGTag> ? ReductionKernelVariant::OneWG
+    : std::is_same_v<KernelTag, KernelMultipleWGTag>
+        ? ReductionKernelVariant::MultipleWG
+        : ReductionKernelVariant::Any;
+
+// Each strategy offers the kernels it launches, in a fixed order, through
+// consider(). The first one matching the requested role and variant is queried
+// through the program manager's fast kernel cache, which the launch then
+// reuses.
 template <typename Param> struct ReductionKernelQuery {
   handler &CGH;
   bool IsAux;
-  __sycl_reduction_kernel_tag_type Tag;
+  ReductionKernelVariant Variant;
   std::optional<typename Param::return_type> Result;
 
   template <typename Name>
-  void consider(bool CandidateIsAux,
-                __sycl_reduction_kernel_tag_type CandidateTag = std::nullopt) {
+  void consider(bool CandidateIsAux, ReductionKernelVariant CandidateVariant =
+                                         ReductionKernelVariant::Any) {
     if (Result || IsAux != CandidateIsAux ||
-        (Tag && (!CandidateTag || Tag->index() != CandidateTag->index())))
+        (Variant != ReductionKernelVariant::Any && Variant != CandidateVariant))
       return;
-    Result = ext::oneapi::get_kernel_info<Name, Param>(
-        getContextFromHandler(CGH), getDeviceFromHandler(CGH));
+    device Dev = getDeviceFromHandler(CGH);
+    Result = get_kernel_info_impl<Param>(HandlerAccess::getContextImpl(CGH),
+                                         *getSyclObjImpl(Dev),
+                                         getDeviceKernelInfo<Name>());
   }
 };
 
@@ -1358,20 +1379,24 @@ struct NDRangeReduction<reduction::strategy::local_atomic_and_atomic_cross_wg> {
 
   static constexpr bool has_num_work_groups_tag() { return false; }
 
+  // The kernel type launched by run(). It is also what
+  // query_reduction_kernels() looks up, and run() checks that they match.
+  // withInitializedMem() always produces an accessor.
   template <typename KernelName, typename KernelType, int Dims,
-            typename Reduction, typename Query>
-  static void query_reduction_kernels(handler &, Query &QueryKernel,
-                                      Reduction &) {
+            typename Reduction>
+  using main_kernel_t =
+      get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
+                                  KernelType, Strategy, Reduction,
+                                  accessor<typename Reduction::result_type>>;
+
+  template <typename KernelName, typename KernelType, int Dims, typename Query,
+            typename Reduction>
+  static void query_reduction_kernels(Query &QueryKernel, Reduction &) {
     static_assert(Reduction::has_identity,
                   "Identityless reductions are not supported by the "
                   "local_atomic_and_atomic_cross_wg strategy.");
-    using OutType = accessor<typename Reduction::result_type>;
-
-    using Name =
-        get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
-                                    KernelType, Strategy, Reduction, OutType>;
-
-    QueryKernel.template consider<reduction_entry_point_t<KernelName, Name>>(
+    QueryKernel.template consider<reduction_entry_point_t<
+        KernelName, main_kernel_t<KernelName, KernelType, Dims, Reduction>>>(
         /*CandidateIsAux=*/false);
   }
 
@@ -1387,17 +1412,17 @@ struct NDRangeReduction<reduction::strategy::local_atomic_and_atomic_cross_wg> {
         reduction::MainKrn, KernelName,
         reduction::strategy::local_atomic_and_atomic_cross_wg, Dims>;
     Redu.template withInitializedMem<Name>(CGH, [&](auto Out) {
-      // withInitializedMem() will always produce an accessor.
-      using OutType = accessor<typename Reduction::result_type>;
-      static_assert(std::is_same_v<OutType, decltype(Out)>,
-                    "OutType in query_reduction_kernels() must match the "
-                    "accessor type produced by withInitializedMem()");
       size_t NElements = Reduction::num_elements;
       local_accessor<typename Reduction::result_type, 1> GroupSum{NElements,
                                                                   CGH};
       using RedName =
           get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
-                                      KernelType, Strategy, Reduction, OutType>;
+                                      KernelType, Strategy, Reduction,
+                                      decltype(Out)>;
+      static_assert(
+          std::is_same_v<
+              RedName, main_kernel_t<KernelName, KernelType, Dims, Reduction>>,
+          "The launched kernel must match the one queried for limits.");
       RedName Krn{Out, GroupSum, KernelFunc};
       CGH.parallel_for<reduction_entry_point_t<KernelName, RedName>>(
           NDRange, Properties, Krn);
@@ -1516,41 +1541,60 @@ struct NDRangeReduction<
       reduction::strategy::group_reduce_and_last_wg_detection;
   static constexpr bool has_num_work_groups_tag() { return false; }
 
+  // Integrated/discrete GPUs have different faster path. For discrete GPUs
+  // fast path requires USM device allocations though, so check for that as
+  // well.
+  static bool use_discrete_groups_counter(handler &CGH) {
+    auto Device = getDeviceFromHandler(CGH);
+    return !Device.get_info<info::device::host_unified_memory>() &&
+           Device.has(aspect::usm_device_allocations);
+  }
+
+  // The kernel types launched by run(). They are also what
+  // query_reduction_kernels() looks up, and run() checks that they match.
   template <typename KernelName, typename KernelType, int Dims,
-            typename Reduction, typename Query>
-  static void query_reduction_kernels(handler &CGH, Query &QueryKernel,
-                                      Reduction &) {
+            typename Reduction, bool DiscreteCounter>
+  struct main_kernel {
+    using OutAccType = decltype(std::declval<Reduction &>().getUserRedVarAccess(
+        std::declval<handler &>()));
+    using PartialSumsAccType = decltype(accessor(
+        std::declval<Reduction &>().getTempBuffer(std::declval<size_t>(),
+                                                  std::declval<handler &>()),
+        std::declval<handler &>(), sycl::read_write, sycl::no_init));
+    using PredAccType = std::conditional_t<
+        DiscreteCounter,
+        decltype(std::declval<Reduction &>().getGroupsCounterAccDiscrete(
+            std::declval<handler &>())),
+        decltype(std::declval<Reduction &>()
+                     .getReadWriteAccessorToInitializedGroupsCounter(
+                         std::declval<handler &>()))>;
+    using type =
+        get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
+                                    KernelType, Strategy, Reduction, OutAccType,
+                                    PartialSumsAccType, PredAccType>;
+  };
+
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction, bool DiscreteCounter>
+  using main_kernel_t = typename main_kernel<KernelName, KernelType, Dims,
+                                             Reduction, DiscreteCounter>::type;
+
+  template <typename KernelName, typename KernelType, int Dims, typename Query,
+            typename Reduction>
+  static void query_reduction_kernels(Query &QueryKernel, Reduction &) {
     static_assert(Reduction::has_identity,
                   "Identityless reductions are not supported by the "
                   "group_reduce_and_last_wg_detection strategy.");
-    using OutAccType =
-        decltype(std::declval<Reduction>().getUserRedVarAccess(CGH));
-    using PartialSumsAccType = decltype(accessor(
-        std::declval<Reduction>().getTempBuffer(std::declval<size_t>(), CGH),
-        CGH, sycl::read_write, sycl::no_init));
-
-    if (auto device = getDeviceFromHandler(CGH);
-        device.get_info<info::device::host_unified_memory>() ||
-        !device.has(aspect::usm_device_allocations)) {
-      using PredAccType =
-          decltype(std::declval<Reduction>()
-                       .getReadWriteAccessorToInitializedGroupsCounter(CGH));
-      using Name = get_reduction_kernel_name_t<
-          reduction::MainKrn, KernelName, Dims, KernelType, Strategy, Reduction,
-          OutAccType, PartialSumsAccType, PredAccType>;
-
-      QueryKernel.template consider<reduction_entry_point_t<KernelName, Name>>(
+    if (use_discrete_groups_counter(QueryKernel.CGH))
+      QueryKernel.template consider<reduction_entry_point_t<
+          KernelName,
+          main_kernel_t<KernelName, KernelType, Dims, Reduction, true>>>(
           /*CandidateIsAux=*/false);
-    } else {
-      using PredAccType =
-          decltype(std::declval<Reduction>().getGroupsCounterAccDiscrete(CGH));
-      using Name = get_reduction_kernel_name_t<
-          reduction::MainKrn, KernelName, Dims, KernelType, Strategy, Reduction,
-          OutAccType, PartialSumsAccType, PredAccType>;
-
-      QueryKernel.template consider<reduction_entry_point_t<KernelName, Name>>(
+    else
+      QueryKernel.template consider<reduction_entry_point_t<
+          KernelName,
+          main_kernel_t<KernelName, KernelType, Dims, Reduction, false>>>(
           /*CandidateIsAux=*/false);
-    }
   }
 
   template <typename KernelName, int Dims, typename PropertiesT,
@@ -1570,12 +1614,17 @@ struct NDRangeReduction<
     accessor PartialSums(PartialSumsBuf, CGH, sycl::read_write, sycl::no_init);
 
     bool IsUpdateOfUserVar = !Redu.initializeToIdentity();
-    auto Rest = [&](auto NWorkGroupsFinished) {
+    auto Rest = [&](auto DiscreteCounter, auto NWorkGroupsFinished) {
       local_accessor<int, 1> DoReducePartialSumsInLastWG{1, CGH};
 
       using Name = get_reduction_kernel_name_t<
           reduction::MainKrn, KernelName, Dims, KernelType, Strategy, Reduction,
           decltype(Out), decltype(PartialSums), decltype(NWorkGroupsFinished)>;
+      static_assert(
+          std::is_same_v<Name,
+                         main_kernel_t<KernelName, KernelType, Dims, Reduction,
+                                       decltype(DiscreteCounter)::value>>,
+          "The launched kernel must match the one queried for limits.");
       Name Krn(Out, PartialSums, NWorkGroupsFinished,
                DoReducePartialSumsInLastWG, IsUpdateOfUserVar, NWorkGroups,
                WGSize, KernelFunc);
@@ -1583,15 +1632,11 @@ struct NDRangeReduction<
           NDRange, Properties, Krn);
     };
 
-    auto device = getDeviceFromHandler(CGH);
-    // Integrated/discrete GPUs have different faster path. For discrete GPUs
-    // fast path requires USM device allocations though, so check for that as
-    // well.
-    if (device.get_info<info::device::host_unified_memory>() ||
-        !device.has(aspect::usm_device_allocations))
-      Rest(Redu.getReadWriteAccessorToInitializedGroupsCounter(CGH));
+    if (use_discrete_groups_counter(CGH))
+      Rest(std::true_type{}, Redu.getGroupsCounterAccDiscrete(CGH));
     else
-      Rest(Redu.getGroupsCounterAccDiscrete(CGH));
+      Rest(std::false_type{},
+           Redu.getReadWriteAccessorToInitializedGroupsCounter(CGH));
   }
 };
 
@@ -1810,35 +1855,45 @@ template <> struct NDRangeReduction<reduction::strategy::range_basic> {
   static constexpr auto Strategy = reduction::strategy::range_basic;
   static constexpr bool has_num_work_groups_tag() { return false; }
 
+  // The kernel type launched by run(). It is also what
+  // query_reduction_kernels() looks up, and run() checks that they match.
   template <typename KernelName, typename KernelType, int Dims,
-            typename Reduction, typename Query>
-  static void query_reduction_kernels(handler &CGH, Query &QueryKernel,
-                                      Reduction &) {
-
+            typename Reduction>
+  struct main_kernel {
     // If reduction has an identity and is not USM, the reducer element is just
     // a thin wrapper around the result type so the partial sum will use the
     // output memory if NWorkGroups == 1. Otherwise, we need to make sure the
     // right output buffer is written in case NWorkGroups == 1.
-    constexpr bool UsePartialSumForOutput =
+    static constexpr bool UsePartialSumForOutput =
         !Reduction::is_usm && Reduction::has_identity;
 
     using PartialSumsType =
-        decltype(std::declval<Reduction>().getWriteAccForPartialReds(
-            std::declval<size_t>(), CGH));
+        decltype(std::declval<Reduction &>().getWriteAccForPartialReds(
+            std::declval<size_t>(), std::declval<handler &>()));
     using OutType = std::conditional_t<
         UsePartialSumForOutput, PartialSumsType,
-        decltype(std::declval<Reduction>().getUserRedVarAccess(CGH))>;
-
+        decltype(std::declval<Reduction &>().getUserRedVarAccess(
+            std::declval<handler &>()))>;
     using PredicateType =
-        decltype(std::declval<Reduction>()
-                     .getReadWriteAccessorToInitializedGroupsCounter(CGH));
-
-    using Name =
+        decltype(std::declval<Reduction &>()
+                     .getReadWriteAccessorToInitializedGroupsCounter(
+                         std::declval<handler &>()));
+    using type =
         get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
                                     KernelType, Strategy, Reduction, OutType,
                                     PartialSumsType, PredicateType>;
+  };
 
-    QueryKernel.template consider<reduction_entry_point_t<KernelName, Name>>(
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  using main_kernel_t =
+      typename main_kernel<KernelName, KernelType, Dims, Reduction>::type;
+
+  template <typename KernelName, typename KernelType, int Dims, typename Query,
+            typename Reduction>
+  static void query_reduction_kernels(Query &QueryKernel, Reduction &) {
+    QueryKernel.template consider<reduction_entry_point_t<
+        KernelName, main_kernel_t<KernelName, KernelType, Dims, Reduction>>>(
         /*CandidateIsAux=*/false);
   }
 
@@ -1887,6 +1942,10 @@ template <> struct NDRangeReduction<reduction::strategy::range_basic> {
     using RedName = get_reduction_kernel_name_t<
         reduction::MainKrn, KernelName, Dims, KernelType, Strategy, Reduction,
         decltype(Out), decltype(PartialSums), decltype(NWorkGroupsFinished)>;
+    static_assert(
+        std::is_same_v<RedName,
+                       main_kernel_t<KernelName, KernelType, Dims, Reduction>>,
+        "The launched kernel must match the one queried for limits.");
     RedName Krn(Out, PartialSums, NWorkGroupsFinished, IdentityContainer, BOp,
                 LocalReds, DoReducePartialSumsInLastWG, IsUpdateOfUserVar,
                 NWorkGroups, WGSize, KernelFunc);
@@ -1937,19 +1996,24 @@ struct NDRangeReduction<reduction::strategy::group_reduce_and_atomic_cross_wg> {
       reduction::strategy::group_reduce_and_atomic_cross_wg;
   static constexpr bool has_num_work_groups_tag() { return false; }
 
+  // The kernel type launched by run(). It is also what
+  // query_reduction_kernels() looks up, and run() checks that they match.
+  // withInitializedMem() always produces an accessor.
   template <typename KernelName, typename KernelType, int Dims,
-            typename Reduction, typename Query>
-  static void query_reduction_kernels(handler &, Query &QueryKernel,
-                                      Reduction &) {
+            typename Reduction>
+  using main_kernel_t =
+      get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
+                                  KernelType, Strategy, Reduction,
+                                  accessor<typename Reduction::result_type>>;
+
+  template <typename KernelName, typename KernelType, int Dims, typename Query,
+            typename Reduction>
+  static void query_reduction_kernels(Query &QueryKernel, Reduction &) {
     static_assert(Reduction::has_identity,
                   "Identityless reductions are not supported by the "
                   "group_reduce_and_atomic_cross_wg strategy.");
-    using OutType = accessor<typename Reduction::result_type>;
-
-    using Name =
-        get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
-                                    KernelType, Strategy, Reduction, OutType>;
-    QueryKernel.template consider<reduction_entry_point_t<KernelName, Name>>(
+    QueryKernel.template consider<reduction_entry_point_t<
+        KernelName, main_kernel_t<KernelName, KernelType, Dims, Reduction>>>(
         /*CandidateIsAux=*/false);
   }
 
@@ -1964,14 +2028,14 @@ struct NDRangeReduction<reduction::strategy::group_reduce_and_atomic_cross_wg> {
     using Name =
         __sycl_reduction_kernel<reduction::MainKrn, KernelName, Strategy, Dims>;
     Redu.template withInitializedMem<Name>(CGH, [&](auto Out) {
-      // withInitializedMem() will always produce an accessor.
-      using OutType = accessor<typename Reduction::result_type>;
-      static_assert(std::is_same_v<OutType, decltype(Out)>,
-                    "OutType in query_reduction_kernels() must match the "
-                    "accessor type produced by withInitializedMem()");
       using RedName =
           get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
-                                      KernelType, Strategy, Reduction, OutType>;
+                                      KernelType, Strategy, Reduction,
+                                      decltype(Out)>;
+      static_assert(
+          std::is_same_v<
+              RedName, main_kernel_t<KernelName, KernelType, Dims, Reduction>>,
+          "The launched kernel must match the one queried for limits.");
       RedName Krn(Out, KernelFunc);
       CGH.parallel_for<reduction_entry_point_t<KernelName, RedName>>(
           NDRange, Properties, Krn);
@@ -2047,16 +2111,21 @@ struct NDRangeReduction<
       reduction::strategy::local_mem_tree_and_atomic_cross_wg;
   static constexpr bool has_num_work_groups_tag() { return false; }
 
+  // The kernel type launched by run(). It is also what
+  // query_reduction_kernels() looks up, and run() checks that they match.
+  // withInitializedMem() always produces an accessor.
   template <typename KernelName, typename KernelType, int Dims,
-            typename Reduction, typename Query>
-  static void query_reduction_kernels(handler &, Query &QueryKernel,
-                                      Reduction &) {
-    using OutType = accessor<typename Reduction::result_type>;
+            typename Reduction>
+  using main_kernel_t =
+      get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
+                                  KernelType, Strategy, Reduction,
+                                  accessor<typename Reduction::result_type>>;
 
-    using Name =
-        get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
-                                    KernelType, Strategy, Reduction, OutType>;
-    QueryKernel.template consider<reduction_entry_point_t<KernelName, Name>>(
+  template <typename KernelName, typename KernelType, int Dims, typename Query,
+            typename Reduction>
+  static void query_reduction_kernels(Query &QueryKernel, Reduction &) {
+    QueryKernel.template consider<reduction_entry_point_t<
+        KernelName, main_kernel_t<KernelName, KernelType, Dims, Reduction>>>(
         /*CandidateIsAux=*/false);
   }
 
@@ -2070,11 +2139,6 @@ struct NDRangeReduction<
     using Name =
         __sycl_reduction_kernel<reduction::MainKrn, KernelName, Strategy, Dims>;
     Redu.template withInitializedMem<Name>(CGH, [&](auto Out) {
-      // withInitializedMem() will always produce an accessor.
-      using OutType = accessor<typename Reduction::result_type>;
-      static_assert(std::is_same_v<OutType, decltype(Out)>,
-                    "OutType in query_reduction_kernels() must match the "
-                    "accessor type produced by withInitializedMem()");
       size_t NElements = Reduction::num_elements;
       size_t WGSize = NDRange.get_local_range().size();
 
@@ -2084,7 +2148,12 @@ struct NDRangeReduction<
 
       using RedName =
           get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
-                                      KernelType, Strategy, Reduction, OutType>;
+                                      KernelType, Strategy, Reduction,
+                                      decltype(Out)>;
+      static_assert(
+          std::is_same_v<
+              RedName, main_kernel_t<KernelName, KernelType, Dims, Reduction>>,
+          "The launched kernel must match the one queried for limits.");
       RedName Krn{Out, LocalReds, KernelFunc};
       CGH.parallel_for<reduction_entry_point_t<KernelName, RedName>>(
           NDRange, Properties, Krn);
@@ -2187,34 +2256,39 @@ struct NDRangeReduction<
       reduction::strategy::group_reduce_and_multiple_kernels;
   static constexpr bool has_num_work_groups_tag() { return false; }
 
+  // The kernel types launched by run(). They are also what
+  // query_reduction_kernels() looks up, and run() checks that they match.
+  template <typename Reduction>
+  using partial_reds_acc_t =
+      decltype(std::declval<Reduction &>().getWriteAccForPartialReds(
+          std::declval<size_t>(), std::declval<handler &>()));
+
   template <typename KernelName, typename KernelType, int Dims,
-            typename Reduction, typename Query>
-  static void query_reduction_kernels(handler &CGH, Query &QueryKernel,
-                                      Reduction &) {
-    // Main kernel
-    using OutType =
-        decltype(std::declval<Reduction>().getWriteAccForPartialReds(
-            std::declval<size_t>(), CGH));
+            typename Reduction>
+  using main_kernel_t =
+      get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
+                                  KernelType, Strategy, Reduction,
+                                  partial_reds_acc_t<Reduction>>;
 
-    // Aux kernel
-    using AuxOutType =
-        decltype(std::declval<Reduction>().getWriteAccForPartialReds(
-            std::declval<size_t>(), CGH));
-    using AuxInType =
-        decltype(std::declval<Reduction>().getReadAccToPreviousPartialReds(
-            CGH));
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction>
+  using aux_kernel_t = get_reduction_kernel_name_t<
+      reduction::AuxKrn, KernelName, Dims, KernelType, Strategy, Reduction,
+      partial_reds_acc_t<Reduction>,
+      decltype(std::declval<Reduction &>().getReadAccToPreviousPartialReds(
+          std::declval<handler &>()))>;
 
-    using Name =
-        get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
-                                    KernelType, Strategy, Reduction, OutType>;
-    using AuxName =
-        get_reduction_kernel_name_t<reduction::AuxKrn, KernelName, Dims,
-                                    KernelType, Strategy, Reduction, AuxOutType,
-                                    AuxInType>;
-
-    QueryKernel.template consider<reduction_entry_point_t<KernelName, Name>>(
+  template <typename KernelName, typename KernelType, int Dims, typename Query,
+            typename Reduction>
+  static void query_reduction_kernels(Query &QueryKernel, Reduction &) {
+    static_assert(Reduction::has_identity,
+                  "Identityless reductions are not supported by the "
+                  "group_reduce_and_multiple_kernels strategy.");
+    QueryKernel.template consider<reduction_entry_point_t<
+        KernelName, main_kernel_t<KernelName, KernelType, Dims, Reduction>>>(
         /*CandidateIsAux=*/false);
-    QueryKernel.template consider<reduction_entry_point_t<KernelName, AuxName>>(
+    QueryKernel.template consider<reduction_entry_point_t<
+        KernelName, aux_kernel_t<KernelName, KernelType, Dims, Reduction>>>(
         /*CandidateIsAux=*/true);
   }
 
@@ -2257,6 +2331,10 @@ struct NDRangeReduction<
     using Name = get_reduction_kernel_name_t<reduction::MainKrn, KernelName,
                                              Dims, KernelType, Strategy,
                                              Reduction, decltype(Out)>;
+    static_assert(
+        std::is_same_v<Name,
+                       main_kernel_t<KernelName, KernelType, Dims, Reduction>>,
+        "The launched kernel must match the one queried for limits.");
     Name Krn(Out, IsUpdateOfUserVar, KernelFunc);
     CGH.parallel_for<reduction_entry_point_t<KernelName, Name>>(
         NDRange, Properties, Krn);
@@ -2298,6 +2376,10 @@ struct NDRangeReduction<
             get_reduction_kernel_name_t<reduction::AuxKrn, KernelName, Dims,
                                         KernelType, Strategy, Reduction,
                                         decltype(Out), decltype(In)>;
+        static_assert(
+            std::is_same_v<
+                Name, aux_kernel_t<KernelName, KernelType, Dims, Reduction>>,
+            "The launched kernel must match the one queried for limits.");
 
         bool IsUpdateOfUserVar = !Reduction::is_usm &&
                                  !Redu.initializeToIdentity() &&
@@ -2342,8 +2424,7 @@ public:
 
   explicit MainKrn(OutAccT Out, identity_container_type IdentityContainer,
                    binary_operation BOp, local_accessor<element_type> LocalReds,
-                   [[maybe_unused]] bool IsUpdateOfUserVar,
-                   KernelType KernelFunc)
+                   bool IsUpdateOfUserVar, KernelType KernelFunc)
       : Out_{Out}, IdentityContainer_{IdentityContainer}, BOp_{BOp},
         LocalReds_{LocalReds}, IsUpdateOfUserVar_{IsUpdateOfUserVar},
         KernelFunc_(KernelFunc) {}
@@ -2478,64 +2559,50 @@ template <> struct NDRangeReduction<reduction::strategy::basic> {
 
   static constexpr bool has_num_work_groups_tag() { return true; }
 
+  // The kernel types launched by run(). They are also what
+  // query_reduction_kernels() looks up, and run() checks that they match. The
+  // output is the user's variable for a single work-group and partial sums
+  // otherwise.
+  template <typename Reduction, typename KernelTag>
+  using out_acc_t = std::conditional_t<
+      std::is_same_v<KernelTag, KernelOneWGTag>,
+      decltype(std::declval<Reduction &>().getUserRedVarAccess(
+          std::declval<handler &>())),
+      decltype(std::declval<Reduction &>().getWriteAccForPartialReds(
+          std::declval<size_t>(), std::declval<handler &>()))>;
+
   template <typename KernelName, typename KernelType, int Dims,
-            typename Reduction, typename Query>
-  static void query_reduction_kernels(handler &CGH, Query &QueryKernel,
-                                      Reduction &) {
-    // For MainKrn
-    {
-      using OutTypeOneWG =
-          decltype(std::declval<Reduction>().getUserRedVarAccess(CGH));
-      using OutTypeMultipleWG =
-          decltype(std::declval<Reduction>().getWriteAccForPartialReds(
-              std::declval<size_t>(), CGH));
+            typename Reduction, typename KernelTag>
+  using main_kernel_t =
+      get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
+                                  KernelType, Strategy, Reduction, KernelTag,
+                                  out_acc_t<Reduction, KernelTag>>;
 
-      using NameOneWG =
-          get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
-                                      KernelType, Strategy, Reduction,
-                                      KernelOneWGTag, OutTypeOneWG>;
+  template <typename KernelName, typename KernelType, int Dims,
+            typename Reduction, typename KernelTag>
+  using aux_kernel_t = get_reduction_kernel_name_t<
+      reduction::AuxKrn, KernelName, Dims, KernelType, Strategy, Reduction,
+      KernelTag, out_acc_t<Reduction, KernelTag>,
+      decltype(std::declval<Reduction &>().getReadAccToPreviousPartialReds(
+          std::declval<handler &>()))>;
 
-      using NameMultipleWG =
-          get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
-                                      KernelType, Strategy, Reduction,
-                                      KernelMultipleWGTag, OutTypeMultipleWG>;
-
-      QueryKernel
-          .template consider<reduction_entry_point_t<KernelName, NameOneWG>>(
-              /*CandidateIsAux=*/false, KernelOneWGTag{});
-      QueryKernel.template consider<
-          reduction_entry_point_t<KernelName, NameMultipleWG>>(
-          /*CandidateIsAux=*/false, KernelMultipleWGTag{});
-    }
-
-    // For AuxKrn
-    {
-      using OutTypeOneWG =
-          decltype(std::declval<Reduction>().getUserRedVarAccess(CGH));
-      using OutTypeMultipleWG =
-          decltype(std::declval<Reduction>().getWriteAccForPartialReds(
-              std::declval<size_t>(), CGH));
-
-      using InType =
-          decltype(std::declval<Reduction>().getReadAccToPreviousPartialReds(
-              CGH));
-
-      using NameOneWG =
-          get_reduction_kernel_name_t<reduction::AuxKrn, KernelName, Dims,
-                                      KernelType, Strategy, Reduction,
-                                      KernelOneWGTag, OutTypeOneWG, InType>;
-
-      using NameMultipleWG = get_reduction_kernel_name_t<
-          reduction::AuxKrn, KernelName, Dims, KernelType, Strategy, Reduction,
-          KernelMultipleWGTag, OutTypeMultipleWG, InType>;
-
-      QueryKernel
-          .template consider<reduction_entry_point_t<KernelName, NameOneWG>>(
-              /*CandidateIsAux=*/true, KernelOneWGTag{});
-      QueryKernel.template consider<
-          reduction_entry_point_t<KernelName, NameMultipleWG>>(
-          /*CandidateIsAux=*/true, KernelMultipleWGTag{});
-    }
+  template <typename KernelName, typename KernelType, int Dims, typename Query,
+            typename Reduction>
+  static void query_reduction_kernels(Query &QueryKernel, Reduction &) {
+    auto Consider = [&](auto KernelTag) {
+      using KernelTagType = decltype(KernelTag);
+      constexpr auto Variant = reduction_kernel_variant_of<KernelTagType>;
+      QueryKernel.template consider<reduction_entry_point_t<
+          KernelName, main_kernel_t<KernelName, KernelType, Dims, Reduction,
+                                    KernelTagType>>>(/*CandidateIsAux=*/false,
+                                                     Variant);
+      QueryKernel.template consider<reduction_entry_point_t<
+          KernelName, aux_kernel_t<KernelName, KernelType, Dims, Reduction,
+                                   KernelTagType>>>(/*CandidateIsAux=*/true,
+                                                    Variant);
+    };
+    Consider(KernelOneWGTag{});
+    Consider(KernelMultipleWGTag{});
   }
 
   template <typename KernelName, int Dims, typename PropertiesT,
@@ -2594,6 +2661,10 @@ template <> struct NDRangeReduction<reduction::strategy::basic> {
           get_reduction_kernel_name_t<reduction::MainKrn, KernelName, Dims,
                                       KernelType, Strategy, Reduction,
                                       KernelTagType, decltype(Out)>;
+      static_assert(
+          std::is_same_v<Name, main_kernel_t<KernelName, KernelType, Dims,
+                                             Reduction, KernelTagType>>,
+          "The launched kernel must match the one queried for limits.");
       Name Krn(Out, IdentityContainer, BOp, LocalReds, IsUpdateOfUserVar,
                KernelFunc);
       CGH.parallel_for<reduction_entry_point_t<KernelName, Name>>(
@@ -2661,6 +2732,10 @@ template <> struct NDRangeReduction<reduction::strategy::basic> {
           using Name = get_reduction_kernel_name_t<
               reduction::AuxKrn, KernelName, Dims, KernelType, Strategy,
               Reduction, KernelTagType, decltype(Out), decltype(In)>;
+          static_assert(
+              std::is_same_v<Name, aux_kernel_t<KernelName, KernelType, Dims,
+                                                Reduction, KernelTagType>>,
+              "The launched kernel must match the one queried for limits.");
           Name Krn(Out, In, BOp, LocalReds, IsUpdateOfUserVar, NWorkItems);
 
           range<1> GlobalRange = {UniformPow2WG ? NWorkItems
@@ -3004,6 +3079,50 @@ private:
 
 } // namespace reduction
 
+/// The main kernel type launched by reduCGFuncMulti(). It is also what the
+/// multi strategy's query_reduction_kernels() looks up, and reduCGFuncMulti()
+/// checks that they match.
+template <typename KernelName, typename KernelType, int Dims,
+          typename KernelTag, typename ReduTupleT, typename ReduIndicesT>
+struct multi_main_kernel;
+
+template <typename KernelName, typename KernelType, int Dims,
+          typename KernelTag, typename... Reductions, size_t... Is>
+struct multi_main_kernel<KernelName, KernelType, Dims, KernelTag,
+                         std::tuple<Reductions...>,
+                         std::index_sequence<Is...>> {
+  using ReduIndicesT = std::index_sequence<Is...>;
+  using ScalarIsT = decltype(filterSequence<Reductions...>(
+      std::declval<IsScalarReduction>(), ReduIndicesT{}));
+  using ArrayIsT = decltype(filterSequence<Reductions...>(
+      std::declval<IsArrayReduction>(), ReduIndicesT{}));
+  using LocalAccsTupleT = decltype(makeReduTupleT(
+      local_accessor<typename Reductions::reducer_element_type, 1>{
+          std::declval<size_t>(), std::declval<handler &>()}...));
+  using IdentitiesTupleT = decltype(makeReduTupleT(
+      std::declval<Reductions &>().getIdentityContainer()...));
+  using BOPsTupleT = decltype(makeReduTupleT(
+      std::declval<Reductions &>().getBinaryOperation()...));
+  using InitToIdentityPropsT = decltype(std::array{
+      std::declval<Reductions &>().initializeToIdentity()...});
+  using OutAccsTupleT =
+      decltype(createReduOutAccs<std::is_same_v<KernelTag, KernelOneWGTag>>(
+          std::declval<size_t>(), std::declval<handler &>(),
+          std::declval<std::tuple<Reductions...> &>(), ReduIndicesT{}));
+
+  using type = get_reduction_kernel_name_t<
+      reduction::MainKrn, KernelName, Dims, KernelType,
+      reduction::strategy::multi, std::tuple<Reductions...>, ReduIndicesT,
+      OutAccsTupleT, LocalAccsTupleT, IdentitiesTupleT, BOPsTupleT, ScalarIsT,
+      ArrayIsT, InitToIdentityPropsT, KernelTag>;
+};
+
+template <typename KernelName, typename KernelType, int Dims,
+          typename KernelTag, typename ReduTupleT, typename ReduIndicesT>
+using multi_main_kernel_t =
+    typename multi_main_kernel<KernelName, KernelType, Dims, KernelTag,
+                               ReduTupleT, ReduIndicesT>::type;
+
 template <typename KernelName, typename KernelType, int Dims,
           typename PropertiesT, typename... Reductions, size_t... Is>
 void reduCGFuncMulti(handler &CGH, KernelType KernelFunc,
@@ -3049,6 +3168,12 @@ void reduCGFuncMulti(handler &CGH, KernelType KernelFunc,
         decltype(LocalAccsTuple), decltype(IdentitiesTuple),
         decltype(BOPsTuple), decltype(ScalarIs), decltype(ArrayIs),
         decltype(InitToIdentityProps), decltype(KernelTag)>;
+    static_assert(
+        std::is_same_v<Name,
+                       multi_main_kernel_t<
+                           KernelName, KernelType, Dims, decltype(KernelTag),
+                           std::tuple<Reductions...>, decltype(ReduIndices)>>,
+        "The launched kernel must match the one queried for limits.");
     Name Krn(OutAccsTuple, LocalAccsTuple, IdentitiesTuple, BOPsTuple, ScalarIs,
              ArrayIs, InitToIdentityProps, KernelFunc);
     CGH.parallel_for<reduction_entry_point_t<KernelName, Name>>(
@@ -3286,64 +3411,20 @@ template <> struct NDRangeReduction<reduction::strategy::multi> {
   static constexpr bool has_num_work_groups_tag() { return true; }
 
   template <typename KernelName, typename KernelType, int Dims, typename Query,
-            typename... Reductions, size_t... Is>
-  static void query_reduction_kernels_impl(
-      handler &CGH, Query &QueryKernel,
-      [[maybe_unused]] std::tuple<Reductions...> &ReduTuple,
-      [[maybe_unused]] std::index_sequence<Is...> ReduIndices) {
-    using ScalarIsT = decltype(filterSequence<Reductions...>(
-        std::declval<IsScalarReduction>(), ReduIndices));
-
-    using ArrayIsT = decltype(filterSequence<Reductions...>(
-        std::declval<IsArrayReduction>(), ReduIndices));
-
-    using LocalAccsTupleT = decltype(makeReduTupleT(
-        local_accessor<typename Reductions::reducer_element_type, 1>{
-            std::declval<size_t>(), CGH}...));
-
-    using IdentitiesTupleT = decltype(makeReduTupleT(
-        std::get<Is>(ReduTuple).getIdentityContainer()...));
-    using BOPsTupleT = decltype(makeReduTupleT(
-        std::get<Is>(ReduTuple).getBinaryOperation()...));
-    using InitToIdentityPropsT =
-        decltype(std::array{std::get<Is>(ReduTuple).initializeToIdentity()...});
-
-    using OutAccsTypeOneWG = decltype(createReduOutAccs<true>(
-        std::declval<size_t>(), CGH, ReduTuple, ReduIndices));
-    using OutAccsTypeMultipleWG = decltype(createReduOutAccs<false>(
-        std::declval<size_t>(), CGH, ReduTuple, ReduIndices));
-
-    using NameOneWG = get_reduction_kernel_name_t<
-        reduction::MainKrn, KernelName, Dims, KernelType, Strategy,
-        std::remove_reference_t<decltype(ReduTuple)>,
-        std::remove_reference_t<decltype(ReduIndices)>, OutAccsTypeOneWG,
-        LocalAccsTupleT, IdentitiesTupleT, BOPsTupleT, ScalarIsT, ArrayIsT,
-        InitToIdentityPropsT, KernelOneWGTag>;
-
-    using NameMultipleWG = get_reduction_kernel_name_t<
-        reduction::MainKrn, KernelName, Dims, KernelType, Strategy,
-        std::remove_reference_t<decltype(ReduTuple)>,
-        std::remove_reference_t<decltype(ReduIndices)>, OutAccsTypeMultipleWG,
-        LocalAccsTupleT, IdentitiesTupleT, BOPsTupleT, ScalarIsT, ArrayIsT,
-        InitToIdentityPropsT, KernelMultipleWGTag>;
-
-    QueryKernel
-        .template consider<reduction_entry_point_t<KernelName, NameOneWG>>(
-            /*CandidateIsAux=*/false, KernelOneWGTag{});
-    QueryKernel
-        .template consider<reduction_entry_point_t<KernelName, NameMultipleWG>>(
-            /*CandidateIsAux=*/false, KernelMultipleWGTag{});
-  }
-
-  template <typename KernelName, typename KernelType, int Dims, typename Query,
             typename... Reductions>
-  static void query_reduction_kernels(handler &CGH, Query &QueryKernel,
-                                      Reductions &...Reds) {
-    std::tuple<Reductions...> ArgsTuple(Reds...);
-    auto ReduIndices = std::make_index_sequence<sizeof...(Reductions)>();
-    auto ReduTuple = detail::tuple_select_elements(ArgsTuple, ReduIndices);
-    query_reduction_kernels_impl<KernelName, KernelType, Dims>(
-        CGH, QueryKernel, ReduTuple, ReduIndices);
+  static void query_reduction_kernels(Query &QueryKernel, Reductions &...) {
+    using ReduTupleT = std::tuple<Reductions...>;
+    using ReduIndicesT = std::index_sequence_for<Reductions...>;
+    QueryKernel.template consider<reduction_entry_point_t<
+        KernelName,
+        multi_main_kernel_t<KernelName, KernelType, Dims, KernelOneWGTag,
+                            ReduTupleT, ReduIndicesT>>>(
+        /*CandidateIsAux=*/false, ReductionKernelVariant::OneWG);
+    QueryKernel.template consider<reduction_entry_point_t<
+        KernelName,
+        multi_main_kernel_t<KernelName, KernelType, Dims, KernelMultipleWGTag,
+                            ReduTupleT, ReduIndicesT>>>(
+        /*CandidateIsAux=*/false, ReductionKernelVariant::MultipleWG);
   }
 
   template <typename KernelName, int Dims, typename PropertiesT,
@@ -3430,40 +3511,6 @@ template <> struct NDRangeReduction<reduction::strategy::auto_select> {
     assert(false && "Must be unreachable!");
   }
 
-  template <typename Reduction>
-  static bool has_num_work_groups_tag(handler &CGH, Reduction &) {
-    auto Delegate = [&](auto Impl) {
-      return Impl.template has_num_work_groups_tag();
-    };
-
-    return delegate_strategy<Reduction>(CGH, Delegate);
-  }
-
-  template <typename... Reductions>
-  static bool has_num_work_groups_tag(handler &, Reductions...) {
-    return Impl<Strat::multi>::has_num_work_groups_tag();
-  }
-
-  template <typename KernelName, typename KernelType, int Dims,
-            typename Reduction, typename Query>
-  static void query_reduction_kernels(handler &CGH, Query &QueryKernel,
-                                      Reduction &Redu) {
-    auto Delegate = [&](auto Impl) {
-      Impl.template query_reduction_kernels<KernelName, KernelType, Dims>(
-          CGH, QueryKernel, Redu);
-    };
-
-    delegate_strategy(CGH, Delegate, Redu);
-  }
-
-  template <typename KernelName, typename KernelType, int Dims, typename Query,
-            typename... Reductions>
-  static void query_reduction_kernels(handler &CGH, Query &QueryKernel,
-                                      Reductions &...Reds) {
-    Impl<Strat::multi>::query_reduction_kernels<KernelName, KernelType, Dims>(
-        CGH, QueryKernel, Reds...);
-  }
-
   template <typename KernelName, int Dims, typename PropertiesT,
             typename KernelType, typename Reduction>
   static void run(handler &CGH, nd_range<Dims> NDRange, PropertiesT &Properties,
@@ -3484,29 +3531,24 @@ template <> struct NDRangeReduction<reduction::strategy::auto_select> {
   }
 };
 
-/// Query the compiled reduction kernel matching the requested role and tag.
-template <typename Param, typename KernelName, int Dims,
-          reduction::strategy Strategy, typename... RestT>
+/// Queries \p Param for the kernel that \p Strategy launches for the given
+/// reductions and kernel function type, picking the main or auxiliary kernel
+/// and, for strategies that compile both, the one- or multi-work-group variant.
+/// Returns std::nullopt if the command group uses a kernel bundle (set
+/// explicitly or created for specialization constants), because the kernel
+/// launched from it may differ from the one the query would find.
+template <typename Param, typename KernelName, typename KernelType, int Dims,
+          reduction::strategy Strategy, typename... Reductions>
 std::optional<typename Param::return_type>
 reduction_kernel_get_info(handler &CGH, bool QueryForAuxKernel,
-                          __sycl_reduction_kernel_tag_type ForKernelTag,
-                          RestT... Rest) {
-  std::tuple<RestT...> ArgsTuple(Rest...);
-  constexpr size_t NumArgs = sizeof...(RestT);
-  static_assert(NumArgs > 1, "No reduction!");
-  auto KernelFunc = std::get<NumArgs - 1>(ArgsTuple);
-  auto ReduIndices = std::make_index_sequence<NumArgs - 1>();
-  auto ReduTuple = detail::tuple_select_elements(ArgsTuple, ReduIndices);
-
-  using KernelType = decltype(KernelFunc);
-
-  ReductionKernelQuery<Param> Query{CGH, QueryForAuxKernel, ForKernelTag, {}};
-  std::apply(
-      [&](auto &...Reds) {
-        NDRangeReduction<Strategy>::template query_reduction_kernels<
-            KernelName, KernelType, Dims>(CGH, Query, Reds...);
-      },
-      ReduTuple);
+                          ReductionKernelVariant Variant, Reductions &...Reds) {
+  static_assert(Strategy != reduction::strategy::auto_select,
+                "The strategy must be resolved before querying its kernels.");
+  if (HandlerAccess::hasKernelBundle(CGH))
+    return std::nullopt;
+  ReductionKernelQuery<Param> Query{CGH, QueryForAuxKernel, Variant, {}};
+  NDRangeReduction<Strategy>::template query_reduction_kernels<
+      KernelName, KernelType, Dims>(Query, Reds...);
   return std::move(Query.Result);
 }
 
@@ -3601,22 +3643,22 @@ void reduction_parallel_for(handler &CGH, range<Dims> Range,
 
   auto CalculateNDRange = [&](bool HasNumWorkGroupsTag,
                               auto QueryKernelWGSize) -> nd_range<NDRDims> {
-    auto ClampToKernelLimit = [&](__sycl_reduction_kernel_tag_type Tag) {
-      const size_t MaxWGSize = QueryKernelWGSize(Tag).value_or(PrefWGSize);
+    auto ClampToKernelLimit = [&](ReductionKernelVariant Variant) {
+      const size_t MaxWGSize = QueryKernelWGSize(Variant).value_or(PrefWGSize);
       if (MaxWGSize != 0 && WGSize > MaxWGSize) {
         WGSize = MaxWGSize;
         NWorkGroups = ComputeNumWorkGroups(WGSize);
       }
     };
     if (!HasNumWorkGroupsTag) {
-      ClampToKernelLimit(std::nullopt);
+      ClampToKernelLimit(ReductionKernelVariant::Any);
     } else {
       if (NWorkGroups == 1)
-        ClampToKernelLimit(KernelOneWGTag{});
+        ClampToKernelLimit(ReductionKernelVariant::OneWG);
       // A smaller work-group can turn a one-group launch into a multi-group
       // launch. The multi-group kernel has its own limit.
       if (NWorkGroups > 1)
-        ClampToKernelLimit(KernelMultipleWGTag{});
+        ClampToKernelLimit(ReductionKernelVariant::MultipleWG);
     }
     const size_t NDRItems = NWorkGroups * WGSize;
     return nd_range<NDRDims>{range<NDRDims>{NDRItems}, range<NDRDims>{WGSize}};
@@ -3690,37 +3732,33 @@ void reduction_parallel_for(handler &CGH, range<Dims> Range,
 
     auto NDRange = CalculateNDRange(
         NDRangeReduction<StrategyToUse>::has_num_work_groups_tag(),
-        [&](auto Tag) {
+        [&](ReductionKernelVariant Variant) {
           return reduction_kernel_get_info<
               info::kernel_device_specific::work_group_size, KernelName,
-              NDRDims, StrategyToUse>(CGH, QueryForAuxKernel, Tag, Redu,
-                                     UpdatedKernelFunc);
+              decltype(UpdatedKernelFunc), NDRDims, StrategyToUse>(
+              CGH, QueryForAuxKernel, Variant, Redu);
         });
 
     reduction_parallel_for<KernelName, StrategyToUse>(CGH, NDRange, Properties,
                                                       Redu, UpdatedKernelFunc);
   } else {
-    bool HasNumWorkGroupsTag = [&]() {
-      if constexpr (Strategy != reduction::strategy::auto_select)
-        return NDRangeReduction<Strategy>::has_num_work_groups_tag();
-      else
-        return std::apply(
-            [&](auto &...Reds) {
-              return NDRangeReduction<Strategy>::has_num_work_groups_tag(
-                  CGH, Reds...);
-            },
-            ReduTuple);
-    }();
-    auto NDRange = CalculateNDRange(HasNumWorkGroupsTag, [&](auto Tag) {
-      return std::apply(
-          [&](auto &...Reds) {
-            return reduction_kernel_get_info<
-                info::kernel_device_specific::work_group_size, KernelName,
-                NDRDims, Strategy>(CGH, QueryForAuxKernel, Tag, Reds...,
-                                   UpdatedKernelFunc);
-          },
-          ReduTuple);
-    });
+    // Only the multi strategy handles more than one reduction.
+    static_assert(Strategy == reduction::strategy::auto_select ||
+                      Strategy == reduction::strategy::multi,
+                  "Multiple reductions require the multi strategy.");
+    constexpr auto StrategyToUse = reduction::strategy::multi;
+    auto NDRange = CalculateNDRange(
+        NDRangeReduction<StrategyToUse>::has_num_work_groups_tag(),
+        [&](ReductionKernelVariant Variant) {
+          return std::apply(
+              [&](auto &...Reds) {
+                return reduction_kernel_get_info<
+                    info::kernel_device_specific::work_group_size, KernelName,
+                    decltype(UpdatedKernelFunc), NDRDims, StrategyToUse>(
+                    CGH, QueryForAuxKernel, Variant, Reds...);
+              },
+              ReduTuple);
+        });
 
     return std::apply(
         [&](auto &...Reds) {

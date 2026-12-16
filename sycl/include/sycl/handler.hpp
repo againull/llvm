@@ -2703,7 +2703,6 @@ private:
             typename PropertyListT>
   friend class accessor;
   friend device detail::getDeviceFromHandler(handler &);
-  friend context detail::getContextFromHandler(handler &);
 
   template <typename DataT, int Dimensions, access::mode AccessMode,
             access::target AccessTarget, access::placeholder IsPlaceholder>
@@ -3077,6 +3076,16 @@ class HandlerAccess {
 public:
   static void internalProfilingTagImpl(handler &Handler) {
     Handler.internalProfilingTagImpl();
+  }
+
+  static detail::context_impl &getContextImpl(handler &Handler) {
+    return Handler.getContextImpl();
+  }
+
+  // True if the command group uses a kernel bundle, either set explicitly or
+  // created for specialization constants.
+  static bool hasKernelBundle(handler &Handler) {
+    return Handler.getOrInsertHandlerKernelBundle(/*Insert=*/false) != nullptr;
   }
 
   static std::function<void()> getHostTaskFunc(detail::HostTask &HT);
